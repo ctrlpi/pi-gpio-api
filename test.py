@@ -175,6 +175,10 @@ class BasePiGpioApiTests:
         self.assertIn("sensors", data)
         self.assertIn("platform", data["agent"])
         self.assertIn("version", data["agent"])
+        # ram (0.9.70+) follows serial, as on the board's label; sd comes only on a real Pi
+        keys = list(data["agent"])
+        self.assertEqual(keys[keys.index("serial") + 1], "ram")
+        self.assertRegex(data["agent"]["ram"], r"^\d+(MB|GB)$")
 
     def test_config_update(self):
         """POST /config/update applies runtime configuration changes"""
@@ -509,6 +513,32 @@ class BasePiGpioApiTests:
                 p = os.path.join(self.sensor_dir, n)
                 if os.path.exists(p):
                     os.remove(p)
+
+    def test_script_timeout_setting_and_504(self):
+        """settings.script_timeout defaults to 20, is clamped to 0-600, and a run past it is killed with 504
+        (0.9.70+); the script runs with scripts/ as its working folder"""
+        upd = lambda body: requests.post(f"{self.base_url}/config/update", headers=self.headers, json=body, timeout=3)
+        st = lambda: requests.get(f"{self.base_url}/config/read", headers=self.headers, timeout=3).json()["settings"]["script_timeout"]
+        name = "test_ci_slow.sh"
+        try:
+            self.assertEqual(st(), 20)
+            for sent, kept in ((900, 600), (-5, 0), ({"settings": {"script_timeout": 30}}, 30)):
+                upd(sent if isinstance(sent, dict) else {"script_timeout": sent})
+                self.assertEqual(st(), kept)
+            self.assertEqual(self._script("write", name, {"content": "pwd\nsleep 3\n"}).status_code, 200)
+            upd({"script_timeout": 1})
+            t = time.time()
+            self.assertEqual(self._script("run", name).status_code, 504)
+            self.assertLess(time.time() - t, 2.5)
+            upd({"script_timeout": 0})                              # no limit
+            r = self._script("run", name)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(os.path.realpath(r.json()["output"]), os.path.realpath(self.sensor_dir))
+        finally:
+            upd({"script_timeout": 20})
+            p = os.path.join(self.sensor_dir, name)
+            if os.path.exists(p):
+                os.remove(p)
 
     def test_script_write_refused_with_default_key(self):
         """/script/write answers 403 while api_key is the shipped default"""
@@ -892,6 +922,25 @@ class BaseWebhookSenderTests:
         got = self.wait_for("/drop", 2, timeout=5)
         self.assertEqual([r[2]["n"] for r in got], [1, 2])
 
+    def test_a_newer_event_replaces_a_pending_retry(self):
+        """An older event's retry would reach a bridge after the newer one and set it back."""
+        sender = self.mod.WebhookSender(2, 30)
+        dead = "http://127.0.0.1:1/dead"           # nothing listens: every post fails at once
+        def pending(attempt, count=1):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                with sender.lock:
+                    t = sender.targets.get(dead)
+                items = [(it[1], it[2]["value"]) for it in (t.items if t else [])]
+                if sum(1 for a, _ in items if a == attempt) >= count:
+                    return items
+                time.sleep(0.05)
+            return items
+        sender.send(dead, {"gpio": 5, "value": 1}, {})
+        self.assertEqual(pending(1), [(1, 1)])     # failed: retried in 30 s
+        sender.send(dead, {"gpio": 5, "value": 0}, {})
+        self.assertEqual(pending(1), [(1, 0)])     # the newer event replaced that retry
+
     def test_idle_target_closes_and_leaves(self):
         cls = self.mod.WebhookSender
         old, cls.IDLE_SECS = cls.IDLE_SECS, 0.3
@@ -1024,6 +1073,40 @@ class BasePinScriptTests:
         time.sleep(0.8)
         self.assertEqual(self.calls, [("17", "relay.sh", ["1"]), ("17", "relay.sh", ["0"])])
 
+    def test_max_limits_a_write_of_1(self):
+        self.cfg(19, type="output", init=0, max=0.3)
+        self.assertEqual(self.manager.write_pin("19", 1).get("duration"), 0.3)
+        time.sleep(0.8)
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 0)
+
+    def test_a_second_pulse_keeps_the_first_pulses_restore_level(self):
+        # Two quick pulses (a double tap, a bridge retry): the pin goes back to its level before the
+        # first, not to the "on" the second one found.
+        self.cfg(19, type="output", init=0, max=0.3)
+        self.manager.write_pin("19", 1)
+        time.sleep(0.1)
+        self.manager.write_pin("19", 1, 0.3)
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 1)
+        time.sleep(0.8)
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 0)
+        # Once that revert ran, a new pulse is measured from the pin again.
+        self.manager.write_pin("19", 1)
+        time.sleep(0.8)
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 0)
+
+    def test_max_never_limits_a_write_of_0(self):
+        self.cfg(19, type="output", init=1, max=0.3)
+        self.assertNotIn("duration", self.manager.write_pin("19", 0))
+        time.sleep(0.8)
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 0)
+
+    def test_off_while_max_runs_stays_off(self):
+        self.cfg(19, type="output", init=0, max=0.3)
+        self.manager.write_pin("19", 1)
+        self.manager.write_pin("19", 0)
+        time.sleep(0.8)
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 0)
+
     def test_output_at_boot_starts_from_what_the_agent_knows(self):
         # An explicit init of 1 on a pin that powers on LOW is a change to on
         self.cfg(18, type="output", init=1, script="on:relay.sh")
@@ -1076,6 +1159,37 @@ class BasePinScriptTests:
         self.assertEqual(len(self.calls), 1)
         time.sleep(0.6)                            # and read again after it
         self.assertEqual(self.calls, [("21", "relay.sh", ["0"]), ("21", "relay.sh", ["1"])])
+
+    def _record_webhooks(self):
+        sent = []
+        m = self.manager
+        m._notify_targets = lambda: [("http://hook/test", {})]
+        m._webhook_sender.send = lambda url, payload, headers: sent.append(payload["value"])
+        self.addCleanup(delattr, m, "_notify_targets")
+        self.addCleanup(delattr, m._webhook_sender, "send")
+        return sent
+
+    def test_a_watched_pin_sends_its_final_value_after_a_dropped_edge(self):
+        self.cfg(21, type="input", watched=True)
+        sent = self._record_webhooks()
+        dev = self.manager.devices["21"]
+        dev.value = 1
+        self.manager._on_edge("21")                # goes to 0: sent
+        dev.value = 0
+        self.manager._on_edge("21")                # back to 1 inside the debounce window: dropped
+        self.assertEqual(sent, [0])
+        time.sleep(0.6)                            # read again after it: 1 was never sent
+        self.assertEqual(sent, [0, 1])
+
+    def test_no_extra_event_when_a_dropped_edge_left_the_value_unchanged(self):
+        self.cfg(21, type="input", watched=True)
+        sent = self._record_webhooks()
+        dev = self.manager.devices["21"]
+        dev.value = 1
+        self.manager._on_edge("21")
+        self.manager._on_edge("21")                # dropped, and the pin still reads 0
+        time.sleep(0.6)
+        self.assertEqual(sent, [0])
 
     def test_a_script_set_on_an_existing_pin_rebases_its_start_point(self):
         seen = []
@@ -1141,12 +1255,236 @@ class BasePinScriptTests:
             self.assertIn("skipped test_ci_no_such_script.sh 1", f.read())
 
 
+class BaseBootLevelTests:
+    """The level an output is claimed at when the agent starts, run inside the server module. The
+    mock output does not drive a line, so the test records the level the agent asks gpiozero for."""
+    SERVER_FILE = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old_cwd = os.getcwd()
+        cls.temp_dir = tempfile.mkdtemp()
+        os.chdir(cls.temp_dir)
+        path = os.path.join(_script_dir, cls.SERVER_FILE)
+        spec = importlib.util.spec_from_file_location("boot_" + cls.SERVER_FILE.replace(".", "_"), path)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+        cls.manager = cls.mod.manager
+
+    @classmethod
+    def tearDownClass(cls):
+        os.chdir(cls.old_cwd)
+        shutil.rmtree(cls.temp_dir, ignore_errors=True)
+
+    def test_an_output_with_no_init_starts_at_logical_0_at_boot(self):
+        claims = []
+        original = self.mod.DigitalOutputDevice
+
+        class Recorder(original):
+            def __init__(self, pin, initial_value=False, **kw):
+                claims.append((pin, initial_value, kw.get("active_high", True)))
+                super().__init__(pin, initial_value=initial_value, **kw)
+
+        self.mod.DigitalOutputDevice = Recorder
+        self.addCleanup(setattr, self.mod, "DigitalOutputDevice", original)
+        self.addCleanup(self.manager.config_pin, "18", {"type": "remove"})
+        self.manager.config_pin("18", {"type": "output", "reversed": True})
+        gpios = self.manager.config.gpios if hasattr(self.manager.config, "gpios") else self.manager.config["gpios"]
+        self.manager.devices.pop("18").close()   # as at boot: the pin is configured, nothing claims it yet
+        claims.clear()
+        self.manager._init_pin("18", gpios["18"])
+        # initial_value False with active_high False: the line is driven high, a reversed relay stays off
+        self.assertEqual(claims, [(18, False, False)])
+
+    def _record_claims(self):
+        """Records the level each output is claimed at (gpio, initial_value)."""
+        claims = []
+        original = self.manager._setup_output
+
+        def record(gpio, reversed_logic=False, initial_value=False):
+            claims.append((int(gpio), initial_value))
+            return original(gpio, reversed_logic, initial_value)
+
+        self.manager._setup_output = record
+        self.addCleanup(delattr, self.manager, "_setup_output")
+        return claims
+
+    def test_a_reconfigured_output_keeps_its_level(self):
+        self.addCleanup(self.manager.config_pin, "19", {"type": "remove"})
+        self.manager.config_pin("19", {"type": "output", "reversed": True})
+        self.manager.write_pin("19", 1)
+        claims = self._record_claims()
+        self.manager.config_pin("19", {"name": "relay"})   # a real change: the pin is claimed again
+        self.assertEqual(claims, [(19, True)], "claimed at the level it had, not with none")
+        self.assertEqual(self.manager.get_pin_info("19")["value"], 1)
+
+    def test_a_config_load_keeps_each_output_level(self):
+        for gpio in ("20", "21"):
+            self.addCleanup(self.manager.config_pin, gpio, {"type": "remove"})
+        self.manager.config_pin("20", {"type": "output"})
+        self.manager.config_pin("21", {"type": "output", "reversed": True})
+        self.manager.write_pin("20", 1)
+        claims = self._record_claims()
+        self.manager._reload()   # what /config/load does after writing config.json
+        self.assertIn((20, True), claims)
+        self.assertIn((21, False), claims)
+        self.assertEqual(self.manager.get_pin_info("20")["value"], 1)
+        self.assertEqual(self.manager.get_pin_info("21")["value"], 0)
+
+
+class TestBootLevelLite(BaseBootLevelTests, unittest.TestCase):
+    SERVER_FILE = "lite.py"
+
+
+@unittest.skipIf(not HAS_FASTAPI_AND_PYDANTIC, "fastapi and pydantic not installed; skipping main.py")
+class TestBootLevelMain(BaseBootLevelTests, unittest.TestCase):
+    SERVER_FILE = "main.py"
+
+
 class TestPinScriptsLite(BasePinScriptTests, unittest.TestCase):
     SERVER_FILE = "lite.py"
 
 
 @unittest.skipIf(not HAS_FASTAPI_AND_PYDANTIC, "fastapi and pydantic not installed; skipping main.py")
 class TestPinScriptsMain(BasePinScriptTests, unittest.TestCase):
+    SERVER_FILE = "main.py"
+
+
+DAY = 1767225600   # 2026-01-01 00:00 UTC
+
+
+class BaseScheduleTests:
+    """scripts/schedule.txt: parsing, the next run on the clock, the tick, and the write check."""
+    SERVER_FILE = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old_cwd = os.getcwd()
+        cls.temp_dir = tempfile.mkdtemp()
+        os.chdir(cls.temp_dir)
+        path = os.path.join(_script_dir, cls.SERVER_FILE)
+        spec = importlib.util.spec_from_file_location("sched_" + cls.SERVER_FILE.replace(".", "_"), path)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.chdir(cls.old_cwd)
+        shutil.rmtree(cls.temp_dir, ignore_errors=True)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        old = self.mod.SENSOR_SCRIPTS_DIR
+        self.mod.SENSOR_SCRIPTS_DIR = self.dir
+        self.addCleanup(setattr, self.mod, "SENSOR_SCRIPTS_DIR", old)
+        self.addCleanup(self.mod.scheduler.load, "")
+        self.runs = []
+
+    def scheduler(self, text):
+        s = self.mod.Scheduler()
+        s.load(text)
+        s._run = lambda job: (self.runs.append(job["file"]), job.update(running=False))
+        return s
+
+    def test_parse(self):
+        jobs, tz, errors = self.mod.parse_schedule(
+            "tz +02:00\n# a comment\n\n5 a.py\n30s b.sh fast  # every 30 s\n2h c.py\n1d d.py\n07:30 e.py on\n")
+        self.assertEqual(errors, [])
+        self.assertEqual(tz, 7200)
+        self.assertEqual(jobs, [(("every", 300), "a.py", []), (("every", 30), "b.sh", ["fast"]),
+                                (("every", 7200), "c.py", []), (("every", 86400), "d.py", []),
+                                (("at", 27000), "e.py", ["on"])])
+
+    def test_parse_errors(self):
+        for text, err in (("5", "line 1: a script name is missing"),
+                          ("5x a.py", "line 1: 5x is not a number with s, m, h or d, or HH:MM"),
+                          ("9s a.py", "line 1: the shortest interval is 10s"),
+                          ("24:00 a.py", "line 1: 24:00 is not a time of day"),
+                          ("5 .a.py", "line 1: .a.py is not a script name"),
+                          ("5 a.py b-c", "line 1: script args must be letters and digits only"),
+                          ("tz 2", "line 1: tz must be like +02:00"),
+                          ("tz +1\ntz +2", "line 2: a second tz line")):
+            self.assertEqual(self.mod.parse_schedule(text)[2][:1], [err], text)
+        self.assertEqual(self.mod.parse_schedule("\n".join(["5 a.py"] * 21))[2], ["line 21: over 20 jobs"])
+
+    def test_next_run_on_the_clock(self):
+        nx = self.mod._schedule_next
+        self.assertEqual(nx(("every", 300), DAY + 301, 0), DAY + 600)
+        self.assertEqual(nx(("every", 420), DAY + 86000, 0), DAY + 86100)   # 7m: 23:55
+        self.assertEqual(nx(("every", 420), DAY + 86200, 0), DAY + 86400)   # then midnight, not 00:02
+        self.assertEqual(nx(("every", 172800), DAY + 10, 0), DAY + 172800)  # 2d: every other day from 1970
+        self.assertEqual(nx(("at", 27000), DAY + 27000, 0), DAY + 86400 + 27000)
+        self.assertEqual(nx(("at", 27000), DAY, 7200), DAY + 27000 - 7200)   # 07:30 at +02:00 is 05:30 UTC
+
+    def test_runs_on_the_clock(self):
+        s = self.scheduler("tz +00:00\n5 a.py\n")
+        for t in (1, 299, 300, 301, 599, 600):
+            s.tick(now=DAY + t, mono=0, clock=True)
+            time.sleep(0.02)
+        self.assertEqual(self.runs, ["a.py", "a.py"])
+
+    def test_every_n_from_start_until_the_clock_is_set(self):
+        s = self.scheduler("10s a.py\n07:30 b.py\n")
+        for m in (100, 109, 110, 115, 120):
+            s.tick(now=0, mono=m, clock=False)
+            time.sleep(0.02)
+        self.assertEqual(self.runs, ["a.py", "a.py"])
+        s.tick(now=DAY + 5, mono=121, clock=True)    # the clock is set: next at :10, on the clock
+        s.tick(now=DAY + 9, mono=125, clock=True)
+        s.tick(now=DAY + 10, mono=126, clock=True)
+        time.sleep(0.02)
+        self.assertEqual(self.runs, ["a.py", "a.py", "a.py"])
+
+    def test_a_job_still_running_is_not_started_again(self):
+        s = self.scheduler("10s a.py\n")
+        s._run = lambda job: self.runs.append(job["file"])   # never finishes
+        for m in (0, 10, 20):
+            s.tick(now=0, mono=m, clock=False)
+            time.sleep(0.02)
+        self.assertEqual(self.runs, ["a.py"])
+
+    def test_write_refuses_a_bad_schedule(self):
+        with self.assertRaises(self.mod.ScriptError) as c:
+            self.mod.write_script("schedule.txt", {"content": "5 a.py\n5x b.py\n"}, "k")
+        self.assertEqual((c.exception.status, str(c.exception)), (400, "line 2: 5x is not a number with s, m, h or d, or HH:MM"))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "schedule.txt")))
+
+    def test_write_and_remove_reload_the_schedule(self):
+        self.mod.write_script("schedule.txt", {"content": "1h a.py\n"}, "k")
+        self.assertEqual([j["file"] for j in self.mod.scheduler.jobs], ["a.py"])
+        self.mod.write_script("schedule.txt", {"remove": True}, "k")
+        self.assertEqual(self.mod.scheduler.jobs, [])
+
+    def test_a_bad_line_at_start_is_skipped(self):
+        lines = []
+        old = self.mod.log_to_file
+        self.mod.log_to_file = lines.append
+        self.addCleanup(setattr, self.mod, "log_to_file", old)
+        s = self.mod.Scheduler()
+        s.load("5 a.py\n5x b.py\n")
+        self.assertEqual([j["file"] for j in s.jobs], ["a.py"])
+        self.assertIn("[Schedule] skipped line 2: 5x is not a number with s, m, h or d, or HH:MM", lines)
+
+    def test_a_run_logs_its_output(self):
+        lines = []
+        old = self.mod.log_to_file
+        self.mod.log_to_file = lines.append
+        self.addCleanup(setattr, self.mod, "log_to_file", old)
+        for name, body in (("t.sh", "echo 23.5\n"), ("q.sh", "true\n")):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write(body)
+            self.mod.Scheduler._run({"file": name, "args": [], "running": True})
+        self.assertIn("[Schedule] t.sh → 23.5", lines)
+        self.assertIn("[Schedule] q.sh ran", lines)
+
+
+class TestScheduleLite(BaseScheduleTests, unittest.TestCase):
+    SERVER_FILE = "lite.py"
+
+
+@unittest.skipIf(not HAS_FASTAPI_AND_PYDANTIC, "fastapi and pydantic not installed; skipping main.py")
+class TestScheduleMain(BaseScheduleTests, unittest.TestCase):
     SERVER_FILE = "main.py"
 
 
@@ -1158,6 +1496,8 @@ if __name__ == "__main__":
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestWebhookSenderLite))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestScanShapeLite))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestPinScriptsLite))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestBootLevelLite))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestScheduleLite))
 
     # 2. Then check fastapi and pydantic, if both available, run against main.py
     if HAS_FASTAPI_AND_PYDANTIC:
@@ -1165,6 +1505,8 @@ if __name__ == "__main__":
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestWebhookSenderMain))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestScanShapeMain))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestPinScriptsMain))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestBootLevelMain))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestScheduleMain))
     else:
         print("Note: fastapi and/or pydantic not installed; skipping main.py tests.")
 

@@ -1,7 +1,7 @@
 # Raspberry Pi GPIO API
 
 [![Platform: Raspberry Pi](https://img.shields.io/badge/platform-Raspberry%20Pi-006400.svg)](#install-on-your-pi)
-[![Version 0.9.50](https://img.shields.io/badge/version-0.9.50-blue.svg)](https://github.com/ctrlpi/pi-gpio-api/tags)
+[![Version 0.9.71](https://img.shields.io/badge/version-0.9.71-blue.svg)](https://github.com/ctrlpi/pi-gpio-api/tags)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![Auth: Api-Key](https://img.shields.io/badge/auth-Api--Key-orange.svg)](#authentication)
 [![License: MIT](https://img.shields.io/badge/license-MIT-188038.svg)](LICENSE)
@@ -242,10 +242,10 @@ Writing to an **unconfigured** pin auto-configures it as an output first. A pin 
 | `type` | `input`, `output`, `vcc`, `gnd`, `remove` | Pin direction. `vcc`/`gnd` are permanently driven and cannot be written or watched. `remove` deletes the pin config. Changing type clears fields that no longer apply (see below). |
 | `init` | `0`, `1`, `"on"`, `"off"`, `"last"`, `"restore"` | Startup behavior, also applied on every live `/gpio/config` call. **Outputs**: drive to value. Inputs: compare to reference and fire on mismatch. `"on"`/`"off"` are word spellings of `1`/`0`, and `"restore"` is a synonym for `"last"`, which uses the value from the last run. Strings are case-insensitive. A JSON boolean (`true`/`false`) also works, coerced to `1`/`0`. Any other integer counts as `1` if nonzero, `0` only if exactly `0` (so `2` and `-1` both mean "on", matching `/gpio/write`). All of this is stored canonically, so `/config/read` and `/gpio/read` always answer `0`, `1` or `"last"`. Unknown words are **rejected**, not stored and ignored. On an input the reference is compared against the pin's reported (logical) value, so `pullup` and `reversed` are already accounted for. If omitted on an output: a pin that's already configured as output keeps its current value unchanged; a pin that's *newly* becoming an output (was `input`, `vcc`, `gnd` or unconfigured) starts at `0`. Cleared automatically when the pin's `type` changes. |
 | `pullup` | `"up"`, `"down"`, `"none"` | Pull resistor (inputs only). Cleared automatically when type is set to `output`, `vcc`, or `gnd`. |
-| `max` | float (seconds) | Maximum pulse duration (outputs only). Writes with a larger `duration` are clamped to it, and writes with **no** `duration` use it as the duration (see `POST /gpio/write` above). Cleared automatically when type is set to `input` or when type is set to `output` if the value is `0` or unset. |
+| `max` | float (seconds) | Maximum pulse duration (outputs only). Writes with a larger `duration` are clamped to it, and writes with **no** `duration` use it as the duration (see `POST /gpio/write` above). It limits only a write that turns the pin on: a write of `0` is never reverted by `max`, so turning a relay off while it runs keeps it off. Cleared automatically when type is set to `input` or when type is set to `output` if the value is `0` or unset. |
 | `reversed` | boolean | Inverts the logical value. **Output**: writes the boolean flip to the physical GPIO pin (physical HIGH = logical 0). **Input**: flips the reported value. Cleared automatically when type is set to `vcc` or `gnd`. |
 | `watched` | boolean | `true` to send a webhook on every write (outputs) or state change (inputs); `false` to stop. Cleared automatically when type is set to `vcc` or `gnd`. Webhooks are only sent when a `webhook_url` is configured. With none set, each watched event is recorded in the agent log instead (see [Webhooks](#webhooks)). |
-| `script` | string | A script from the agent's `scripts/` folder to run when the pin's value changes (inputs and outputs, agent 0.9.50 or later): `[on:\|off:]<file> [args]`. `on:` runs it only when the pin goes to `1`, `off:` only when it goes to `0`, and neither passes the value; with no prefix it runs on both and gets the new value, `1` or `0`, as its last argument. A space after the prefix is accepted, and the agent stores it without. It runs only on a real change of the logical value: an input edge, a write, a `duration` revert, or a boot or reconfiguration that changes the level (an output restored with `init: "last"` starts from its saved value, any other output from `0`, an input is compared with its `init`). It does not need `watched`. A file that is missing is skipped and logged. `""` or `null` clears it, and it is cleared automatically when type is set to `vcc` or `gnd`. It runs like `/script/run` (same 15 second limit), queued per pin in order (20 at most, the oldest dropped and logged), and never holds up the API. |
+| `script` | string | A script from the agent's `scripts/` folder to run when the pin's value changes (inputs and outputs, agent 0.9.50 or later): `[on:\|off:]<file> [args]`. `on:` runs it only when the pin goes to `1`, `off:` only when it goes to `0`, and neither passes the value; with no prefix it runs on both and gets the new value, `1` or `0`, as its last argument. A space after the prefix is accepted, and the agent stores it without. It runs only on a real change of the logical value: an input edge, a write, a `duration` revert, or a boot or reconfiguration that changes the level (an output restored with `init: "last"` starts from its saved value, any other output from `0`, an input is compared with its `init`). It does not need `watched`. A file that is missing is skipped and logged. `""` or `null` clears it, and it is cleared automatically when type is set to `vcc` or `gnd`. It runs like `/script/run` (same `script_timeout` limit), queued per pin in order (20 at most, the oldest dropped and logged), and never holds up the API. |
 
 ## Sensors
 
@@ -281,7 +281,7 @@ Sensors are pure config plus on-demand reads: no pins, no background polling, no
 
 Scripts live in the **`scripts/` folder next to `main.py`**. `install.sh` creates it and seeds it with a one-line `cpu-temp.sh` example; drop your own scripts in beside it, or write them over the API (see [Scripts](#scripts)). The agent creates the folder only on a `/script/write`; with no folder, every sensor just reads `script not found`.
 
-Scripts can have arguments as `"<file> [args...]"`, where the file is a **bare filename** in `scripts/`: no paths, no `..`, no leading dot, no subfolders. It's run as `sh scripts/<file> <args>` (a `.py` file runs with the agent's own Python instead) with a 15-second timeout, and its **stdout** (first 2 KB) is the reading, so it needs no `./` prefix, no executable bit, and nothing on `PATH`. Arguments may contain letters and digits only. Inline shell commands are **not** accepted: nothing is ever parsed by a shell, so pipes, redirects, and command substitution cannot be injected through the API.
+Scripts can have arguments as `"<file> [args...]"`, where the file is a **bare filename** in `scripts/`: no paths, no `..`, no leading dot, no subfolders. It's run as `sh scripts/<file> <args>` (a `.py` file runs with the agent's own Python instead) with a time limit of `script_timeout` seconds (default `20`), and its **stdout** (first 2 KB) is the reading, so it needs no `./` prefix, no executable bit, and nothing on `PATH`. Arguments may contain letters and digits only. Inline shell commands are **not** accepted: nothing is ever parsed by a shell, so pipes, redirects, and command substitution cannot be injected through the API.
 
 `scripts/` is the **only** folder a sensor can run anything from. That folder is hardcoded (no config field or API call can widen it), so a holder of the API key can never point a sensor at an arbitrary file or binary on the device. To surface something outside it (e.g. `/sys/class/thermal/thermal_zone0/temp`), drop a one-line script into `scripts/` that reads it: the restriction is on what the *API* can point at, not on what a script you stage there may itself read. Scripts run with the server's privileges; keep the agent on a trusted LAN, as with the rest of the API. Once a key holder can write scripts (see [Scripts](#scripts)), they can run any code the server's user can: lock writes with `write.lock` when you don't need them.
 
@@ -364,7 +364,7 @@ curl -X POST -H "Api-Key: <key>" http://<pi-host-addr>:8314/script/run/answer.sh
 # → {"name": "answer.sh", "exit_code": 0, "output": "42"}
 ```
 
-A run works like a sensor read: `sh scripts/<file> <args>`, or the agent's own Python for a `.py` file, with no shell parsing the arguments. `output` is the script's **stdout** as text (first 2 KB, trailing whitespace trimmed), never parsed as JSON. A script still running after 15 seconds is killed and the call returns `504` `{"error": "script timed out"}`.
+A run works like a sensor read: `sh scripts/<file> <args>`, or the agent's own Python for a `.py` file, with no shell parsing the arguments. `output` is the script's **stdout** as text (first 2 KB, trailing whitespace trimmed), never parsed as JSON. A script still running after `script_timeout` seconds (default `20`, `0` for no limit) is killed and the call returns `504` `{"error": "script timed out"}`.
 
 ### Write protection
 
@@ -391,6 +391,10 @@ The lock blocks writes over the API, not code. `/script/run` still works while l
 
 `write.lock` shows up in `/script/list` like any other file, and running it returns `400`.
 
+## Schedule
+
+**Schedule (0.9.71+).** `scripts/schedule.txt` runs scripts on a timer, one job per line: `<when> <file> [args]`, where `when` is a number with `s`, `m`, `h` or `d` (no unit: minutes; at least 10 s) or a time of day `HH:MM`, and an optional line `tz +02:00` sets the time zone (a Pico or ESP32 uses UTC without it). Once NTP has set the clock, a job runs on the clock (`5` at :00, :05, ...); until then every N from start. Up to 20 jobs. The agent reads the file at start and after a `/script/write` of it, and refuses a bad file with `400`. Each run is logged with its output.
+
 ## Agent Setup
 
 Read and change the agent's own configuration, and drive process and device lifecycle (restart, upgrade, logs).
@@ -411,10 +415,10 @@ Returns the agent's identity plus its full config:
 | Field | Description |
 |-------|-------------|
 | `name` | Agent name: configured name, else the hostname, or `pi-<model>-<serial4>` when the hostname is the stock `raspberrypi`. |
-| `agent` | Live machine facts, computed on every read and **never stored**, in this order:<br>`platform`: the board model with the marketing words dropped (`Raspberry Pi 5 Model B Rev 1.1` is reported as `Pi 5 B Rev 1.1`)<br>`os`: on a Pi the distro codename and word size, e.g. `Bookworm 64-bit` or `Trixie 32-bit`; the bare system/release pair elsewhere<br>`host`: this machine's hostname<br>`serial`: the board serial from `/proc/cpuinfo`, `""` off-Pi<br>`ip`: this machine's local network address<br>`mac`: the address of the interface carrying that `ip`, wireless or wired, whichever holds the default route; `""` if it can't be determined<br>`wifi`: SSID, `""` when wired or unavailable<br>`signal`: dBm, `null` with no wireless link<br>`cpu_temperature`: Pi only, absent off-Pi<br>`uptime`: a short human string of at most two units, largest first (`"3d 4h"`, `"4h 12m"`, `"12m"`, `"38s"`)<br>`version`: the agent's software version<br>`config_updated`: when `config.json` itself was last written, as UTC `"YYYY-MM-DD HH:MM:SS"` (the file's own mtime, so it answers "when did this agent last change"); `""` if it has never been written<br><br>Sending it back on `/config/update` or `/config/load` is ignored. `version` is kept in lockstep with `pico-gpio-api` and `esp32-gpio-api`, so a matching `version` means matching API behavior. |
+| `agent` | Live machine facts, computed on every read and **never stored**, in this order:<br>`platform`: the board model with the marketing words dropped (`Raspberry Pi 5 Model B Rev 1.1` is reported as `Pi 5 B Rev 1.1`)<br>`os`: on a Pi the distro codename and word size, e.g. `Bookworm 64-bit` or `Trixie 32-bit`; the bare system/release pair elsewhere<br>`host`: this machine's hostname<br>`serial`: the board serial from `/proc/cpuinfo`, `""` off-Pi<br>`ram`: the board's RAM as printed on it (`"4GB"`), read once at start-up<br>`sd`: the size of the disk holding `/`, usually the SD card, rounded to whole GB (`"32GB"`)<br>`ip`: this machine's local network address<br>`mac`: the address of the interface carrying that `ip`, wireless or wired, whichever holds the default route; `""` if it can't be determined<br>`wifi`: SSID, `""` when wired or unavailable<br>`signal`: dBm, `null` with no wireless link<br>`cpu_temperature`: Pi only, absent off-Pi<br>`uptime`: a short human string of at most two units, largest first (`"3d 4h"`, `"4h 12m"`, `"12m"`, `"38s"`)<br>`version`: the agent's software version<br>`config_updated`: when `config.json` itself was last written, as UTC `"YYYY-MM-DD HH:MM:SS"` (the file's own mtime, so it answers "when did this agent last change"); `""` if it has never been written<br><br>Sending it back on `/config/update` or `/config/load` is ignored. `version` is kept in lockstep with `pico-gpio-api` and `esp32-gpio-api`, so a matching `version` means matching API behavior. |
 | `notifications` | The general-purpose webhook target: `webhook` and `webhook_key`. |
 | `bridges` | The three bridge callbacks: `homekit`, `homekit_key`, `matter`, `matter_key`, `homebridge`, `homebridge_key` (see [Bridge callbacks](#bridge-callbacks-bridgeshomekit--bridgesmatter--bridgeshomebridge)). |
-| `settings` | Operational toggles: `docs_enabled` (Full version only; ignored in Lite), `logs_enabled`, `log_days`. |
+| `settings` | Operational toggles: `docs_enabled` (Full version only; ignored in Lite), `logs_enabled`, `log_days`, `script_timeout`. |
 | `sensors` | Named-sensor configuration map (see [Sensors](#sensors)). |
 | `gpios` | Per-pin configuration map (see [GPIO](#gpio); always the last field). |
 
@@ -436,7 +440,8 @@ so a later `/config/read` shows them nested:
   "homebridge_key": "",
   "docs_enabled": false,
   "logs_enabled": true,
-  "log_days": 7
+  "log_days": 7,
+  "script_timeout": 20
 }
 ```
 
@@ -444,7 +449,7 @@ so a later `/config/read` shows them nested:
 |---|---|
 | `webhook_url`, `webhook_key` | `notifications.webhook`, `notifications.webhook_key` |
 | `matter`, `matter_key`, `homekit`, `homekit_key`, `homebridge`, `homebridge_key` | `bridges.*` |
-| `docs_enabled`, `logs_enabled`, `log_days` | `settings.*` (`docs_enabled` applies to Full version only) |
+| `docs_enabled`, `logs_enabled`, `log_days`, `script_timeout` | `settings.*` (`docs_enabled` applies to Full version only) |
 | `name`, `api_key` | top level, ungrouped |
 
 The grouped spelling works too (`{"settings": {"log_days": 5}}`), and either way each group
@@ -461,6 +466,8 @@ The live `agent` block is read-only: if it is present in an update or a whole-co
 
 Log retention is controlled by the `log_days` config field (default `7`, range `0`-`30`, clamped). An hourly background pass trims `agent.log` down to that many days; setting `log_days` to `0` clears the file immediately and then keeps only the last hour on each pass.
 
+Scripts (sensor reads, `/script/run` and pin scripts) may run for `script_timeout` seconds (agent 0.9.70 or later; default `20`, range `0`-`600`, clamped; `0` means no limit). A script still running then is killed, with everything it started.
+
 ## Errors
 
 Error responses are JSON `{"error": ...}`, except 404 which has an empty body:
@@ -473,7 +480,7 @@ Error responses are JSON `{"error": ...}`, except 404 which has an empty body:
 | `404` | Unknown pin/name, or unknown route | empty |
 | `413` | Request body over 16 KB | `{"error": "Request body too large"}`. Checked before authentication, so an oversized body is refused whatever key it carries. The largest real request is a full `/config/load` (every pin named, with sensors), which is well under it |
 | `422` | Request body fails validation | `{"error": [<validation error list>]}`. Special case: `GET /gpio/scan` off-Pi returns `{"agent": {...}, "error": "Platform does not support GPIOs"}` |
-| `504` | `/script/run` still running after 15 seconds (killed) | `{"error": "script timed out"}` |
+| `504` | `/script/run` still running after `script_timeout` seconds (killed) | `{"error": "script timed out"}` |
 
 ## Webhooks
 
@@ -491,10 +498,10 @@ No webhook URL is configured by default. When a watched event occurs with **no t
 
 ### Delivery and retries
 
-A failed delivery is retried **twice more, 30 seconds apart** (3 attempts in total, per target). A
+A failed delivery is retried **three more times, 20 seconds apart** (4 attempts over 60 seconds, per target). A
 non-2xx answer counts as a failure just like a refused connection - which is what carries an event
 across a bridge restart: the bridge answers `401` until it has re-pushed its key onto this agent
-(it does that off the first rejected event), so the retry 30s later is the one that lands. Each
+(it does that off the first rejected event), so the retry 20s later is the one that lands. Each
 attempt is logged, with the reason and whether another is coming.
 
 ### Bridge callbacks (`bridges.homekit` / `bridges.matter` / `bridges.homebridge`)
