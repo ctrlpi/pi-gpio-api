@@ -63,6 +63,13 @@ red() {
   if [ -t 2 ]; then printf '\033[1;31m%s\033[0m\n' "$1" >&2; else printf '%s\n' "$1" >&2; fi
 }
 
+# Installs a missing apt package. sudo asks for a password on the terminal; stdin is closed because
+# with curl | bash it is this script, which apt-get could swallow.
+apt_install() {
+  echo "$1 is missing: installing it (sudo may ask for your password)..."
+  { sudo apt-get update && sudo apt-get install -y "$1"; } </dev/null
+}
+
 if ! command -v python3 >/dev/null 2>&1; then
   red "Error: python3 was not found, and pi-gpio-api needs Python $PYTHON_MIN or newer."
   red "Install it and re-run:"
@@ -173,6 +180,12 @@ fi
 VENV_DIR="$DIR/venv"
 # Recreate the venv if missing or broken.
 if [ ! -x "$VENV_DIR/bin/python" ] || ! "$VENV_DIR/bin/python" -c '' 2>/dev/null; then
+  # Without python3-venv (which holds ensurepip) the venv would be created with no pip.
+  if ! python3 -c 'import ensurepip' 2>/dev/null && ! apt_install python3-venv; then
+    red "Error: could not install python3-venv. Install it, then re-run this installer:"
+    red "  sudo apt-get update && sudo apt-get install -y python3-venv"
+    exit 1
+  fi
   [ -d "$VENV_DIR" ] && echo "Rebuilding virtual environment..." || echo "Creating virtual environment..."
   rm -rf "$VENV_DIR"
   python3 -m venv --system-site-packages "$VENV_DIR"
@@ -197,8 +210,16 @@ if [ "$LITE" = true ]; then
   FILTER_EXPR='^(fastapi|pydantic|uvicorn)$'
 fi
 if grep -qi raspberry /proc/device-tree/model 2>/dev/null; then
-  # Verify apt-installed GPIO backend (python3-lgpio or python3-rpi.gpio).
-  if ! python3 -c "import lgpio" 2>/dev/null && ! python3 -c "import RPi.GPIO" 2>/dev/null; then
+  # Verify apt-installed GPIO backend (python3-lgpio or python3-rpi.gpio), installing it when missing.
+  has_gpio() { python3 -c "import lgpio" 2>/dev/null || python3 -c "import RPi.GPIO" 2>/dev/null; }
+  if ! has_gpio; then
+    # Bullseye (11) and older have no python3-lgpio.
+    OS_VERSION="$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID%%.*}")"
+    GPIO_PKG="python3-lgpio"
+    [ "${OS_VERSION:-12}" -lt 12 ] 2>/dev/null && GPIO_PKG="python3-rpi.gpio"
+    apt_install "$GPIO_PKG" || true
+  fi
+  if ! has_gpio; then
     echo "Error: a GPIO backend is required. Install one, then re-run this script:" >&2
     echo "  sudo apt-get update && sudo apt-get install -y python3-lgpio     # Bookworm or newer (required on a Pi 5)" >&2
     echo "  sudo apt-get update && sudo apt-get install -y python3-rpi.gpio  # Bullseye or older (no python3-lgpio there)" >&2
